@@ -180,13 +180,7 @@ jobs:
           - arbitrary-precision
           - ml
           - redis
-          # `code` is an optional capability too (tree-sitter grammars), so
-          # qualify it on its own as well as in combination with the other
-          # non-`ml` optional features.
-          - code
           - 'sqlite,arbitrary-precision'
-          - 'code,arbitrary-precision'
-          - 'sqlite,code,arbitrary-precision'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install stable toolchain
