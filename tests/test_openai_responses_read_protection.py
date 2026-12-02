@@ -425,7 +425,8 @@ def test_responses_read_command_with_releasable_json_output_compresses(monkeypat
     is released to compression even with HEADROOM_PROTECT_READS=1."""
     monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
     handler = _handler_with_router(_lossy_router())
-    json_output = "[" + ",".join(f'{{"line": {i}, "text": "value {i}"}}' for i in range(60)) + "]"
+    # Above the 2000-char small-shell floor, which keeps shorter results verbatim.
+    json_output = "[" + ",".join(f'{{"line": {i}, "text": "value {i}"}}' for i in range(80)) + "]"
     payload = {
         "model": "gpt-5",
         "input": [

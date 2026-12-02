@@ -1757,3 +1757,94 @@ def test_openai_responses_adapter_historical_user_follows_compress_user_messages
     assert new_payload["input"][0]["content"][0]["text"] == (expected_user_text or historical_text)
     assert new_payload["input"][1]["output"] == "compressed history"
     assert new_payload["input"][2]["content"][0]["text"] == current_text
+
+
+def _kompress_everything(router: ContentRouter) -> None:
+    def compress(self, content: str, **_kwargs):
+        return RouterCompressionResult(
+            compressed="condensed",
+            original=content,
+            strategy_used=CompressionStrategy.KOMPRESS,
+        )
+
+    router.compress = MethodType(compress, router)
+
+
+# A 1370-char page of agent instructions printed by a CLI (ohc skill): small
+# enough that lossy compression saves little and drops words the agent acts on.
+_SMALL_SHELL_PAGE = ("Read every page. Leave working agents alone. " * 30)[:1370]
+
+
+def test_openai_responses_adapter_keeps_small_exec_command_output_verbatim():
+    """#3590 parity: a short Codex exec_command result is never lossily compressed."""
+    router = ContentRouter()
+    _kompress_everything(router)
+    handler = _handler_with_router(router)
+    payload = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "exec_command",
+                "arguments": '{"cmd": "ohc skill"}',
+            },
+            {"type": "function_call_output", "call_id": "call_1", "output": _SMALL_SHELL_PAGE},
+        ],
+    }
+
+    new_payload, modified, *_rest = handler._compress_openai_responses_live_text_units_with_router(
+        payload, model="gpt-5", request_id="req_test"
+    )
+
+    assert modified is False, "a 1370-char shell result must reach the model unchanged"
+    assert new_payload == payload
+
+
+def test_openai_responses_continuation_keeps_small_exec_command_output_verbatim():
+    """A previous_response_id continuation carries only the output; the call's
+    name comes from the connection (tool_names_by_call_id)."""
+    router = ContentRouter()
+    _kompress_everything(router)
+    handler = _handler_with_router(router)
+    payload = {
+        "model": "gpt-5",
+        "previous_response_id": "resp_1",
+        "input": [
+            {"type": "function_call_output", "call_id": "call_1", "output": _SMALL_SHELL_PAGE},
+        ],
+    }
+
+    new_payload, modified, *_rest = handler._compress_openai_responses_live_text_units_with_router(
+        payload,
+        model="gpt-5",
+        request_id="req_test",
+        tool_names_by_call_id={"call_1": "exec_command"},
+    )
+
+    assert modified is False, "the remembered exec_command name must protect the short output"
+    assert new_payload == payload
+
+
+def test_openai_responses_adapter_still_compresses_large_exec_command_output():
+    router = ContentRouter()
+    _kompress_everything(router)
+    handler = _handler_with_router(router)
+    payload = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "exec_command",
+                "arguments": '{"cmd": "cargo test"}',
+            },
+            {"type": "function_call_output", "call_id": "call_1", "output": _SMALL_SHELL_PAGE * 3},
+        ],
+    }
+
+    _new_payload, modified, *_rest = handler._compress_openai_responses_live_text_units_with_router(
+        payload, model="gpt-5", request_id="req_test"
+    )
+
+    assert modified is True, "large build/test logs still take the lossy path"

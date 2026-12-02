@@ -2703,6 +2703,7 @@ class OpenAIHandlerMixin:
         from headroom.transforms.content_router import (
             _custom_tool_call_commands,
             _is_read_command,
+            _is_small_shell_result,
             _read_output_should_be_protected,
             _tool_call_command_text,
             read_protection_enabled,
@@ -2741,6 +2742,7 @@ class OpenAIHandlerMixin:
         # cross-turn dedup protection set below: a [↑…] fold of a read would
         # break the exact-bytes contract just like lossy compression would.
         read_protected_call_ids: set[str] = set()
+        shell_small_call_ids: set[str] = set()
 
         timing_sink: dict[str, float] = timing if timing is not None else {}
 
@@ -2782,6 +2784,21 @@ class OpenAIHandlerMixin:
                     ):
                         read_protected_call_ids.add(call_id)
                         continue
+                # Small shell results stay verbatim, as on the chat/Anthropic
+                # path (#3590). Codex runs every command through exec_command;
+                # a short page of instructions compressed lossily reads as
+                # complete and the model acts on what was dropped.
+                if (
+                    isinstance(call_id, str)
+                    and call_id not in excluded_call_ids
+                    and _is_small_shell_result(
+                        function_name_by_call_id.get(call_id),
+                        _responses_part_text(item.get("output")),
+                        router.config.bash_tool_names,
+                    )
+                ):
+                    shell_small_call_ids.add(call_id)
+                    continue
                 if isinstance(call_id, str) and call_id in excluded_call_ids:
                     if call_id in verbatim_excluded_call_ids:
                         continue
@@ -2827,6 +2844,10 @@ class OpenAIHandlerMixin:
                     candidates.append((idx, slot_ref, text))
 
         _add_timing("compression_live_unit_extraction", extraction_started)
+        if shell_small_call_ids:
+            logger.debug(
+                "Responses: %d small shell outputs kept verbatim", len(shell_small_call_ids)
+            )
         if not candidates and not lossless_excluded:
             return payload, False, 0, [], {}, [], 0
 
@@ -8588,6 +8609,11 @@ class OpenAIHandlerMixin:
             # for this connection (including rejected/repeated continuations).
             ws_tool_names_by_call_id: dict[str, str] = {}
             ws_tool_context_exhausted = False
+            # Every other tool's name, so name-based guards (the small-shell
+            # floor, #3590) still apply when a continuation frame carries only
+            # the output. Oldest evicted first: losing one only lets that
+            # output take the ordinary compression path again.
+            ws_other_tool_names_by_call_id: OrderedDict[str, str] = OrderedDict()
 
             def _remember_ws_tool_call(item: Any) -> None:
                 nonlocal ws_tool_context_exhausted
@@ -8604,6 +8630,12 @@ class OpenAIHandlerMixin:
                 name = unwrap_tool_call_name(name, item.get("arguments") or item.get("input"))
                 if not is_tool_excluded(name, ("headroom_retrieve",)):
                     ws_tool_names_by_call_id.pop(call_id, None)
+                    ws_other_tool_names_by_call_id.pop(call_id, None)
+                    ws_other_tool_names_by_call_id[call_id] = name
+                    while (
+                        len(ws_other_tool_names_by_call_id) > _OPENAI_RESPONSES_TOOL_CONTEXT_LIMIT
+                    ):
+                        ws_other_tool_names_by_call_id.popitem(last=False)
                     return
                 if (
                     call_id not in ws_tool_names_by_call_id
@@ -9657,7 +9689,10 @@ class OpenAIHandlerMixin:
                                         inner_payload,
                                         session_id=_responses_session_header(ws_headers),
                                     ),
-                                    tool_names_by_call_id=dict(ws_tool_names_by_call_id),
+                                    tool_names_by_call_id={
+                                        **ws_other_tool_names_by_call_id,
+                                        **ws_tool_names_by_call_id,
+                                    },
                                 )
                                 for _timing_name, _timing_ms in frame_compression_timing.items():
                                     _record_ws_compression_timing(_timing_name, _timing_ms)
